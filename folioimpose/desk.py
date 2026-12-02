@@ -6,7 +6,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from .imposition import Stock, trim_fits
+from .imposition import Stock, signature_orientations, trim_fits
 from .job import Job
 from .manuscript import Page
 from .output import export_job, preflight
@@ -39,9 +39,8 @@ class Workbench:
         commands.pack(fill="x")
         for title, command in (
             ("Open project", self.open_project), ("Save as", self.save),
-            ("Paper & fold", self.configure), ("Sign signature", self.sign),
-            ("Proof history", self.show_history), ("Preflight", self.inspect),
-            ("Export press package", self.export),
+            ("Paper & fold", self.configure), ("Orientation", self.show_orientation), ("Sign signature", self.sign),
+            ("Proof history", self.show_history), ("Preflight", self.inspect), ("Export press package", self.export),
         ):
             ttk.Button(commands, text=title, command=lambda action=command: self.run(action)).pack(side="left", padx=(0, 4))
 
@@ -156,32 +155,50 @@ class Workbench:
             ("height", "Height (mm)", self.job.stock.height),
             ("margin", "Edge allowance (mm)", self.job.stock.margin),
             ("turn", "Turnover", self.job.stock.turn),
+            ("grain", "Grain runs", self.job.stock.grain),
+            ("gripper", "Gripper (mm)", self.job.stock.gripper),
             ("capacity", "Pages per signature", self.job.capacity),
         )):
             ttk.Label(dialog, text=label, padding=(12, 6)).grid(row=i, column=0, sticky="w")
             values[field] = tk.StringVar(value=value)
-            if field in ("turn", "capacity"):
-                options = ("long", "short") if field == "turn" else (4, 8, 12, 16)
+            if field in ("turn", "grain", "capacity"):
+                options = {
+                    "turn": ("long", "short"), "grain": ("none", "width", "height"),
+                    "capacity": (4, 8, 12, 16),
+                }[field]
                 widget = ttk.Combobox(dialog, textvariable=values[field], values=options, state="readonly")
             else:
                 widget = ttk.Entry(dialog, textvariable=values[field])
             widget.grid(row=i, column=1, padx=(0, 12), sticky="ew")
 
-        def apply():
-            try:
-                stock = Stock.read({
-                    key: int(values[key].get()) if key in ("width", "height", "margin") else values[key].get()
-                    for key in ("name", "width", "height", "margin", "turn")
-                })
-                self.job.configure(stock, int(values["capacity"].get()))
-            except ValueError as exc:
-                messagebox.showerror("Paper and fold", str(exc), parent=dialog)
-                return
+        def applied(stock, capacity):
+            self.job.configure(stock, capacity)
             self.dirty = True
             dialog.destroy()
             self.refresh()
 
-        ttk.Button(dialog, text="Reimpose", command=apply).grid(row=len(values), column=1, padx=12, pady=12, sticky="e")
+        def apply():
+            try:
+                stock = Stock.read({
+                    key: int(values[key].get()) if key in ("width", "height", "margin", "gripper")
+                    else values[key].get()
+                    for key in ("name", "width", "height", "margin", "grain", "gripper", "turn")
+                })
+                applied(stock, int(values["capacity"].get()))
+            except ValueError as exc:
+                messagebox.showerror("Paper and fold", str(exc), parent=dialog)
+
+        def rotate():
+            try:
+                capacity = int(values["capacity"].get())
+                applied(self.job.stock.rotated(), capacity)
+            except ValueError as exc:
+                messagebox.showerror("Paper and fold", str(exc), parent=dialog)
+
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=len(values), column=1, padx=12, pady=12, sticky="e")
+        ttk.Button(buttons, text="Rotate paper 90°", command=rotate).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Reimpose", command=apply).pack(side="left")
         dialog.bind("<Escape>", lambda _: dialog.destroy())
 
     def sign(self):
@@ -232,10 +249,10 @@ class Workbench:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title("Preflight findings")
-        rows = tk.Listbox(dialog, width=86, height=min(14, len(issues)), exportselection=False)
+        rows = tk.Listbox(dialog, width=96, height=min(14, len(issues)), exportselection=False)
         rows.pack(fill="both", expand=True, padx=12, pady=12)
         for issue in issues:
-            rows.insert("end", f"Signature {issue.signature}  |  {issue.message}")
+            rows.insert("end", f"Signature {issue.signature}  |  {issue.stage}: {issue.message}")
 
         def focus(_):
             selection = rows.curselection()
@@ -321,11 +338,55 @@ class Workbench:
         view = "Archived proof" if self.archived else "Signature"
         self.caption.set(f"{view} {signature.number}   ·   {signature.stock.name}")
         state = f"Signed by {approval.signer}   ·   {approval.digest[:12]}" if approval else "Proof required"
-        self.status.set(f"{state}   ·   {signature.capacity} binding slots")
+        self.status.set(f"{state}   ·   {signature.capacity} binding slots   ·   {self.orientation_summary(signature)}")
         if self.mode.get() == "Folded":
             self.draw_folded(signature)
         else:
             self.draw_sheet(signature)
+
+    def orientation_summary(self, signature):
+        if self.archived is not None:
+            return "archived proof keeps its recorded orientation"
+        current = signature_orientations(signature)[0]
+        if current.usable:
+            return f"fold parallel to {current.stock.grain_label}"
+        return f"orientation blocked: {current.blockers()[0]}"
+
+    def show_orientation(self):
+        self.require_current()
+        dialog = tk.Toplevel(self.root)
+        dialog.title(f"Orientation · signature {self.signature.get()}")
+        dialog.transient(self.root)
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        signature = self.current_signature()
+        for orientation in signature_orientations(signature):
+            frame = ttk.LabelFrame(body, text=f"{orientation.label}: {orientation.stock.width} × "
+                                              f"{orientation.stock.height} mm · {orientation.stock.grain_label}",
+                                   padding=10)
+            frame.pack(fill="x", pady=(0, 8))
+            for ok, text in (
+                (orientation.fold_ok, orientation.fold_detail),
+                (orientation.gripper_ok, orientation.gripper_detail),
+            ):
+                ttk.Label(frame, text=f"{'PASS' if ok else 'BLOCK'}  {text}", justify="left",
+                          wraplength=520).pack(anchor="w")
+            if orientation.trim_ok:
+                ttk.Label(frame, text="PASS  Every trim fits the printable panel.", justify="left",
+                          wraplength=520).pack(anchor="w")
+            else:
+                for detail in orientation.trim_issues:
+                    ttk.Label(frame, text=f"BLOCK  {detail}", justify="left", wraplength=520).pack(anchor="w")
+            ttk.Button(frame, text="Use this direction",
+                       command=lambda o=orientation: self.adopt_orientation(o, dialog)).pack(anchor="e", pady=(6, 0))
+        ttk.Button(body, text="Close", command=dialog.destroy).pack(anchor="e")
+
+    def adopt_orientation(self, orientation, dialog):
+        if orientation.stock != self.job.stock:
+            self.job.replan(self.job.pages, orientation.stock, self.job.capacity)
+            self.dirty = True
+            self.refresh()
+        dialog.destroy()
 
     def draw_sheet(self, signature):
         canvas, stock = self.canvas, signature.stock
@@ -337,12 +398,21 @@ class Workbench:
         allowance = stock.margin * scale
         canvas.create_rectangle(x + allowance, y + allowance, right - allowance, bottom - allowance,
                                 outline="#89998e", dash=(4, 3))
+        if stock.gripper > stock.margin:
+            grip = stock.gripper * scale
+            canvas.create_rectangle(x, y, right, y + grip, fill="#d9cdb8", width=0)
+            canvas.create_text(x + 6, y + grip / 2, anchor="w", fill=INK,
+                               text=f"gripper {stock.gripper} mm")
         fold = (x + right) / 2
         canvas.create_line(fold, y, fold, bottom, fill=INK, dash=(3, 3))
+        if self.archived is None and not stock.fold_parallel_grain:
+            canvas.create_line(fold - 3, y, fold - 3, bottom, fill="#9e3f22", width=2)
+            canvas.create_text(fold + 8, bottom - 10, anchor="sw", fill="#9e3f22", justify="left",
+                               text=f"fold crosses {stock.grain_label}")
         sheet = signature.sheets[self.sheet.get() - 1]
         side = self.mode.get().lower()
         canvas.create_text(x, y - 12, anchor="w", fill=INK,
-                           text=f"Sheet {sheet.number}  ·  {side}  ·  {stock.width} × {stock.height} mm")
+                           text=f"Sheet {sheet.number}  ·  {side}  ·  {stock.width} × {stock.height} mm  ·  {stock.grain_label}")
         selected = self.pages.selection()
         for placement in getattr(sheet, side):
             slot, rect = placement.slot, placement.trim

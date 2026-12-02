@@ -1,12 +1,12 @@
 """Preflight and deterministic two-sided PostScript production packages."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from .imposition import placement_record, trim_fits
+from .imposition import placement_record, reading_order_issues
 from .job import atomic_write
 from .proofs import fingerprint
 
@@ -15,19 +15,28 @@ from .proofs import fingerprint
 class Finding:
     signature: int
     message: str
+    stage: str = "layout"
+
+
+def orientation_findings(job, signature):
+    """Report each stage where the planned feed direction fails, in order."""
+    orientation = job.orientation(signature)
+    if orientation.usable:
+        return []
+    return [
+        Finding(signature.number, detail, "orientation")
+        for detail in orientation.blockers()
+    ]
 
 
 def preflight(job):
     issues = []
     for signature in job.layout:
         if job.approval_for(signature) is None:
-            issues.append(Finding(signature.number, "Current layout needs a signed proof"))
-        for sheet in signature.sheets:
-            for side in ("front", "back"):
-                for placement in getattr(sheet, side):
-                    if not trim_fits(placement, signature.stock):
-                        page = placement.slot.number
-                        issues.append(Finding(signature.number, f"Sheet {sheet.number} {side} {placement.panel}: page {page} trim exceeds the printable panel"))
+            issues.append(Finding(signature.number, "Current layout needs a signed proof", "proof"))
+        issues.extend(orientation_findings(job, signature))
+        for detail in reading_order_issues(signature):
+            issues.append(Finding(signature.number, detail, "reading-order"))
     return tuple(issues)
 
 
@@ -88,7 +97,7 @@ def manifest(job):
         approval = job.approval_for(signature)
         signatures.append({
             "number": signature.number, "first_logical_page": signature.first,
-            "stock": asdict(signature.stock),
+            "stock": signature.stock.record(),
             "layout_sha256": fingerprint(signature), "signed_by": approval.signer,
             "sheets": [
                 {

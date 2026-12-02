@@ -122,7 +122,8 @@
     "width": 425,
     "height": 301,
     "margin": 12,
-    "turn": "long"
+    "turn": "long",
+    "grain": "height"
   },
   "capacity": 8,
   "history": [],

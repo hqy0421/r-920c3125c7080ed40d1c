@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-from folioimpose.imposition import Stock
+from folioimpose.imposition import Stock, signature_orientations
 from folioimpose.job import Job
 from folioimpose.manuscript import Page
 from folioimpose.output import export_job, preflight
@@ -104,3 +104,46 @@ class PressWorkflow(unittest.TestCase):
             target = Path(folder) / "saved.json"
             job.save(target)
             self.assertEqual(Job.read(target).record(), job.record())
+
+    def test_planned_fold_must_run_parallel_to_declared_grain(self):
+        self.job.configure(Stock("Cross grain", 301, 425, 12, "long", grain="width", gripper=18), 8)
+        finding = next(item for item in preflight(self.job) if item.stage == "orientation")
+        self.assertIn("across the width-run grain", finding.message)
+        with self.assertRaisesRegex(ValueError, "before signing"):
+            self.job.sign(1, "Proofreader")
+
+    def test_rotating_stock_restores_a_grain_compliant_feed_with_reading_order(self):
+        job = Job.read(SAMPLES / "field-notes-rotate-to-grain.json")
+        current, rotated = signature_orientations(job.layout[0])
+        self.assertFalse(current.usable)
+        self.assertTrue(rotated.usable)
+        job.rotate_stock()
+        self.assertEqual((job.stock.width, job.stock.height, job.stock.grain), (425, 301, "height"))
+        outer = job.layout[0].sheets[0]
+        self.assertEqual(tuple(p.slot.number for p in outer.front), (8, 1))
+        self.assertEqual(tuple(p.slot.number for p in outer.back), (2, 7))
+        for number in (1, 2):
+            job.sign(number, f"Proofreader {number}")
+        self.assertEqual(preflight(job), ())
+
+    def test_rotation_that_loses_the_panel_to_the_gripper_stays_blocked(self):
+        job = Job.read(SAMPLES / "field-notes-gripper-blocked.json")
+        current, rotated = signature_orientations(job.layout[0])
+        self.assertFalse(current.fold_ok)
+        self.assertFalse(rotated.gripper_ok)
+        self.assertIn("tallest trim is 200 mm", rotated.gripper_detail)
+        messages = [item.message for item in preflight(job) if item.stage == "orientation"]
+        self.assertTrue(any("grain" in message for message in messages))
+        with self.assertRaisesRegex(ValueError, "before signing"):
+            job.sign(1, "Proofreader")
+
+    def test_archived_proof_survives_a_blocked_orientation_change(self):
+        self.sign_all()
+        prior = self.job.approval_for(self.job.layout[0])
+        self.job.configure(Stock("Cross grain", 301, 425, 12, "long", grain="width"), 8)
+        self.assertIsNone(self.job.approval_for(self.job.layout[0]))
+        archived = [item for item in self.job.history if item.digest == prior.digest][0]
+        self.assertEqual(archived.signature.stock.grain, "height")
+        self.assertTrue(signature_orientations(archived.signature)[0].usable)
+        with self.assertRaises(ValueError):
+            export_job(self.job, Path(tempfile.gettempdir()) / "never.zip")

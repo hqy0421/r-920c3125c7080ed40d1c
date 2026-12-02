@@ -1,12 +1,11 @@
 """Project state, current proofs and V1 workbench persistence."""
 
-from dataclasses import asdict
 import json
 import os
 from pathlib import Path
 import tempfile
 
-from .imposition import Stock, plan, trim_fits
+from .imposition import Stock, check_orientation, plan, reading_order_issues
 from .manuscript import identifier, read_pages, substitute
 from .proofs import Approval, current_approval, fingerprint
 
@@ -51,7 +50,7 @@ class Job:
     def record(self):
         return {
             "format": 1, "name": self.name, "pages": [page.record() for page in self.pages],
-            "stock": asdict(self.stock), "capacity": self.capacity,
+            "stock": self.stock.record(), "capacity": self.capacity,
             "history": [approval.record() for approval in self.history], "active": sorted(self.active),
         }
 
@@ -69,12 +68,24 @@ class Job:
     def configure(self, stock, capacity):
         self.replan(self.pages, stock, capacity)
 
+    def rotate_stock(self):
+        """Re-impose the same physical sheet fed turned 90 degrees."""
+        self.replan(self.pages, self.stock.rotated(), self.capacity)
+
+    def orientation(self, signature):
+        pages = tuple(slot.page for slot in signature.slots if slot.page is not None)
+        return check_orientation("As loaded", pages, signature.stock, signature.capacity, signature.number)
+
     def sign(self, number, signer):
         if not 1 <= number <= len(self.layout):
             raise ValueError("Unknown signature number")
         signature = self.layout[number - 1]
-        if any(not trim_fits(p, signature.stock) for sheet in signature.sheets for p in (*sheet.front, *sheet.back)):
-            raise ValueError("Resolve trim violations before signing")
+        orientation = self.orientation(signature)
+        if not orientation.usable:
+            raise ValueError("Resolve orientation violations before signing:\n" + "\n".join(orientation.blockers()))
+        issues = reading_order_issues(signature)
+        if issues:
+            raise ValueError("Resolve reading-order violations before signing:\n" + "\n".join(issues))
         approval = Approval.sign(signature, signer)
         self.history += (approval,)
         self.active |= {approval.digest}
